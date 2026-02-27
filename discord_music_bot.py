@@ -26,25 +26,36 @@ async def on_ready():
 
 
 @bot.event
-async def on_command_error(ctx, error):
-    logger.error(
-        "커맨드 에러 - command=%s, author=%s, error=%r",
-        getattr(ctx.command, "name", None),
-        ctx.author,
-        error,
-    )
+async def on_command_error(ctx: commands.Context, error: commands.CommandError):
+    command_name = getattr(ctx.command, "name", "알 수 없는 명령어")
+    logger.error("명령어 에러 발생 [%s] (user: %s) - %s", command_name, ctx.author, error)
+
     if isinstance(error, commands.MissingRequiredArgument):
-        return await ctx.send("인자가 부족해요. 예: `!재생 <검색어/URL>`")
-    if isinstance(error, commands.CommandNotFound):
-        return
-    return await ctx.send("명령 처리 중 오류가 발생했어요. `bot.log`를 확인해 주세요.")
+        await ctx.send(f"필요한 인자가 부족합니다. (예: `!{command_name} <내용>`)")
+    elif isinstance(error, commands.CommandNotFound):
+        # 명령어를 찾지 못한 경우는 보통 무시합니다.
+        pass
+    elif isinstance(error, commands.CommandOnCooldown):
+        await ctx.send(f"명령어 쿨타임입니다. {error.retry_after:.1f}초 후에 다시 시도해주세요.")
+    else:
+        # 이외의 예외 (에러 로그에 기록되고 유저에게 기본 메시지 전달)
+        await ctx.send("명령어 처리 중 오류가 발생했습니다. 자세한 사항은 봇의 로그를 확인해주세요.")
 
 
-async def main():
+async def main() -> None:
     async with bot:
         await bot.add_cog(Music(bot))
-        await bot.start(get_discord_token())
+        try:
+            token = get_discord_token()
+            await bot.start(token)
+        except Exception as e:
+            logger.critical("봇 시작 실패: %s", e)
+            raise
 
 
-asyncio.run(main())
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        logger.info("봇 실행이 사용자에 의해 중단되었습니다.")
 

@@ -34,16 +34,41 @@ def _load_default_playlist(shuffle: bool = False) -> list[str]:
     return lines
 
 
+import collections
+
+MAX_CACHE_SIZE = 50
+
 class Music(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
         self.queue: asyncio.Queue[YTDLSource] = asyncio.Queue()
         self.current: Optional[YTDLSource] = None
         self.is_playing: bool = False
-        self.cache: dict[str, tuple[str, dict]] = {}
+        self.cache: collections.OrderedDict[str, tuple[str, dict]] = collections.OrderedDict()
         self.is_loop_mode: bool = False
         self._last_query: Optional[str] = None
         self._default_entries: list[str] = []
+
+    async def _get_or_load_source(self, keyword: str) -> Optional[YTDLSource]:
+        """캐시를 확인하고 없으면 유튜브에서 정보를 가져와 플레이어 객체를 반환합니다."""
+        try:
+            if keyword in self.cache:
+                filename, data = self.cache[keyword]
+                # LRU 방식처럼 최근 사용 항목을 맨 뒤로 보냄
+                self.cache.move_to_end(keyword)
+            else:
+                filename, data = await YTDLSource.get_filename(
+                    keyword, loop=self.bot.loop, stream=True
+                )
+                self.cache[keyword] = filename, data
+                if len(self.cache) > MAX_CACHE_SIZE:
+                    self.cache.popitem(last=False)
+
+            player = await YTDLSource.from_filename(filename, data)
+            return player
+        except Exception as e:
+            logger.error("노래 로드 중 오류 발생 (%s): %s", keyword, e)
+            return None
 
     @commands.command(aliases=["입장"])
     async def join(self, ctx: commands.Context):
@@ -82,15 +107,7 @@ class Music(commands.Cog):
                 keyword,
             )
 
-            if keyword in self.cache:
-                filename, data = self.cache[keyword]
-            else:
-                filename, data = await YTDLSource.get_filename(
-                    keyword, loop=self.bot.loop, stream=True
-                )
-                self.cache[keyword] = filename, data
-
-            player = await YTDLSource.from_filename(filename, data)
+            player = await self._get_or_load_source(keyword)
             if player is None:
                 await ctx.send("노래를 가져오는데 문제 발생. URL을 확인해주세요.")
                 return
@@ -137,24 +154,13 @@ class Music(commands.Cog):
         entry = self._default_entries.pop(0)
         self._last_query = entry
 
-        try:
-            if entry in self.cache:
-                filename, data = self.cache[entry]
-            else:
-                filename, data = await YTDLSource.get_filename(
-                    entry, loop=self.bot.loop, stream=True
-                )
-                self.cache[entry] = filename, data
+        player = await self._get_or_load_source(entry)
+        if player is None:
+            logger.warning("기본 플리 항목 로드 실패: %s", entry)
+            return
 
-            player = await YTDLSource.from_filename(filename, data)
-            if player is None:
-                logger.warning("기본 플리 항목 로드 실패: %s", entry)
-                return
-
-            await self.queue.put(player)
-            await ctx.send(f"[기본플리] {player.title} 대기열에 추가.")
-        except Exception as e:
-            logger.warning("기본 플리 항목 처리 중 오류 (%s): %s", entry, e)
+        await self.queue.put(player)
+        await ctx.send(f"[기본플리] {player.title} 대기열에 추가.")
 
     async def play_next(self, ctx: commands.Context):
         if not self.queue.empty():
@@ -209,17 +215,7 @@ class Music(commands.Cog):
 
         # 2순위: 대기열이 비어 있고, 루프 모드면 마지막 곡을 무한 반복
         if self.is_loop_mode and self._last_query:
-            if self._last_query in self.cache:
-                filename, data = self.cache[self._last_query]
-            else:
-                filename, data = await YTDLSource.get_filename(
-                    self._last_query,
-                    loop=self.bot.loop,
-                    stream=True,
-                )
-                self.cache[self._last_query] = filename, data
-
-            player = await YTDLSource.from_filename(filename, data)
+            player = await self._get_or_load_source(self._last_query)
             if player is None:
                 logger.warning("루프 모드에서 마지막 곡 로드 실패")
                 return
@@ -298,31 +294,47 @@ class Music(commands.Cog):
     @commands.command(aliases=["플리"])
     async def playlist(self, ctx: commands.Context):
         """대기열(큐) 목록 출력 (= !플리)"""
-        if not self.queue.empty():
-            message = "플레이리스트:\n"
-            temp_queue = list(self.queue._queue)
-            for idx, player in enumerate(temp_queue, start=1):
-                message += f"{idx}. {player.title}\n"
-            await ctx.send(message)
-        else:
+        if self.queue.empty():
             await ctx.send("대기열이 비어 있습니다.")
+            return
+
+        message = "플레이리스트:\n"
+        # asyncio.Queue는 직접적인 이터레이션을 지원하지 않으므로 임시 리스트로 복사 후 순회합니다.
+        temp_list = []
+        while not self.queue.empty():
+            temp_list.append(self.queue.get_nowait())
+
+        for idx, player in enumerate(temp_list, start=1):
+            message += f"{idx}. {player.title}\n"
+        
+        # 다시 큐에 넣기
+        for item in temp_list:
+            self.queue.put_nowait(item)
+
+        await ctx.send(message)
 
     @commands.command(aliases=["삭제"])
     async def remove(self, ctx: commands.Context, index: int):
         """대기열(큐)에 있는 곡 삭제. 사용법: !remove 1 (= !삭제 1)"""
-        if not self.queue.empty():
-            temp_queue = list(self.queue._queue)
-            if 0 < index <= len(temp_queue):
-                removed = temp_queue.pop(index - 1)
-                await ctx.send(f"삭제: {removed.title}")
-
-                self.queue = asyncio.Queue()
-                for item in temp_queue:
-                    await self.queue.put(item)
-            else:
-                await ctx.send("유효한 번호를 입력하세요.")
-        else:
+        if self.queue.empty():
             await ctx.send("대기열이 비어 있습니다.")
+            return
+
+        q_size = self.queue.qsize()
+        if index <= 0 or index > q_size:
+            await ctx.send("유효한 번호를 입력하세요.")
+            return
+
+        temp_list = []
+        while not self.queue.empty():
+            temp_list.append(self.queue.get_nowait())
+
+        removed = temp_list.pop(index - 1)
+        
+        for item in temp_list:
+            self.queue.put_nowait(item)
+
+        await ctx.send(f"삭제: {removed.title}")
 
     @commands.command(aliases=["종료"])
     async def shutdown(self, ctx: commands.Context):

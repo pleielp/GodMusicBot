@@ -15,7 +15,7 @@ logger = logging.getLogger(__name__)
 # Suppress noise about console usage from errors
 youtube_dl.utils.bug_reports_message = lambda *args, **kwargs: ""
 
-ytdl_format_options = {
+YTDL_FORMAT_OPTIONS = {
     "format": "bestaudio/best",
     "outtmpl": "%(extractor)s-%(id)s-%(title)s.%(ext)s",
     "restrictfilenames": True,
@@ -30,12 +30,12 @@ ytdl_format_options = {
     "skip-download": True,
 }
 
-ffmpeg_options = {
+FFMPEG_OPTIONS = {
     "before_options": "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 -analyzeduration 0 -probesize 32",
     "options": "-vn",
 }
 
-ytdl = youtube_dl.YoutubeDL(ytdl_format_options)
+ytdl = youtube_dl.YoutubeDL(YTDL_FORMAT_OPTIONS)
 
 
 class YTDLSource(discord.PCMVolumeTransformer):
@@ -47,14 +47,22 @@ class YTDLSource(discord.PCMVolumeTransformer):
 
     @classmethod
     async def get_filename(cls, url: str, *, loop=None, stream: bool = False):
-        loop = loop or asyncio.get_event_loop()
-        logger.info("get_filename 요청 - loop=%s, url=%s", loop, url)
+        loop = loop or asyncio.get_running_loop()
+        logger.info("get_filename 요청 - url=%s", url)
 
         started_at = time()
-        data = await loop.run_in_executor(
-            None, lambda: ytdl.extract_info(url, download=False)
-        )
+        try:
+            data = await loop.run_in_executor(
+                None, lambda: ytdl.extract_info(url, download=False)
+            )
+        except Exception as e:
+            logger.error("yt-dlp 추출 중 오류 발생: %s", e)
+            raise
+
         logger.info("yt-dlp extract_info 소요시간=%.3fs", time() - started_at)
+
+        if not data:
+            raise ValueError(f"'{url}'에서 데이터를 가져오지 못했습니다.")
 
         if "entries" in data:
             data = data["entries"][0]
@@ -68,17 +76,24 @@ class YTDLSource(discord.PCMVolumeTransformer):
             discord.FFmpegPCMAudio(
                 filename,
                 executable=ffmpeg_executable_path(),
-                **ffmpeg_options,
+                **FFMPEG_OPTIONS,
             ),
             data=data,
         )
 
     @classmethod
     async def from_url(cls, url: str, *, loop=None, stream: bool = False):
-        loop = loop or asyncio.get_event_loop()
-        data = await loop.run_in_executor(
-            None, lambda: ytdl.extract_info(url, download=False)
-        )
+        loop = loop or asyncio.get_running_loop()
+        try:
+            data = await loop.run_in_executor(
+                None, lambda: ytdl.extract_info(url, download=False)
+            )
+        except Exception as e:
+            logger.error("yt-dlp 추출 중 오류 발생: %s", e)
+            raise
+
+        if not data:
+            raise ValueError(f"'{url}'에서 데이터를 가져오지 못했습니다.")
 
         if "entries" in data:
             data = data["entries"][0]
@@ -88,7 +103,7 @@ class YTDLSource(discord.PCMVolumeTransformer):
             discord.FFmpegPCMAudio(
                 filename,
                 executable=ffmpeg_executable_path(),
-                **ffmpeg_options,
+                **FFMPEG_OPTIONS,
             ),
             data=data,
         )
